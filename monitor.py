@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import requests
 from playwright.sync_api import sync_playwright
@@ -53,6 +54,7 @@ TRANSIENT_QUERY_KEYS = {
     "x-amz-expires", "x-amz-security-token", "x-amz-algorithm",
     "x-amz-signedheaders", "q-signature", "q-sign-time", "q-key-time",
 }
+SENSITIVE_QUERY_WORDS = ("token", "auth", "secret", "key", "sign", "cookie", "pass", "jwt")
 
 
 def send_wechat(title: str, content: str):
@@ -70,6 +72,18 @@ def send_wechat(title: str, content: str):
         timeout=15,
     )
     print("PushPlus 响应:", resp.text)
+
+
+def sanitize_url_for_log(url: str) -> str:
+    parts = urlsplit(url)
+    safe_q = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        kl = k.lower()
+        if any(w in kl for w in SENSITIVE_QUERY_WORDS):
+            safe_q.append((k, "***"))
+        else:
+            safe_q.append((k, v[:40]))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(safe_q), ""))
 
 
 def clean_cookies(items: list) -> list:
@@ -134,6 +148,10 @@ def create_platform_context(browser, platform: str):
         viewport={"width": 1440, "height": 900},
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     )
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+    )
+
     if platform in PLATFORM_SECRETS:
         all_cookies = []
         all_ls = {}
@@ -149,16 +167,20 @@ def create_platform_context(browser, platform: str):
 
         if all_ls:
             ls_json = json.dumps(all_ls, ensure_ascii=False)
-            context.add_init_script(f"""
-                try {{
-                    if (window === window.top && window.location.protocol.startsWith("http")) {{
-                        const lsData = {ls_json};
-                        for (const [k, v] of Object.entries(lsData)) {{
-                            window.localStorage.setItem(k, String(v));
-                        }}
-                    }}
-                }} catch (e) {{}}
-            """)
+            script = (
+                "try {\n"
+                "  if (window === window.top && window.location.protocol.startsWith('http')) {\n"
+                "    if (!window.sessionStorage.getItem('__monitor_ls_injected')) {\n"
+                "      const lsData = " + ls_json + ";\n"
+                "      for (const [k, v] of Object.entries(lsData)) {\n"
+                "        window.localStorage.setItem(k, String(v));\n"
+                "      }\n"
+                "      window.sessionStorage.setItem('__monitor_ls_injected', '1');\n"
+                "    }\n"
+                "  }\n"
+                "} catch (e) {}\n"
+            )
+            context.add_init_script(script)
             print(f"[{platform}] 已配置 {len(all_ls)} 条 LocalStorage，键名: {list(all_ls.keys())}")
     return context
 
@@ -211,6 +233,214 @@ def has_login_button(page) -> bool:
             });
         }
     """)
+
+
+def open_rubii_rating_menu(page) -> bool:
+    """在 Rubii 发现页左上角找到并点击眼睛图标，打开【内容设定】下拉菜单"""
+    already_open = page.evaluate("""
+        () => {
+            const txt = document.body.innerText || '';
+            return txt.includes('内容设定') || (txt.includes('PG13') && txt.includes('R+'));
+        }
+    """)
+    if already_open:
+        return True
+
+    found = page.evaluate("""
+        () => {
+            document.querySelectorAll('[data-monitor-eye-btn]').forEach(el => el.removeAttribute('data-monitor-eye-btn'));
+            const isVisible = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            // 先定位顶栏的“关注”或“发现”标签
+            let anchorLeft = null;
+            const navItems = Array.from(document.querySelectorAll('a, button, span, div'));
+            for (const el of navItems) {
+                if (el.children.length > 0 || !isVisible(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.top > 100 || r.left > 500) continue;
+                const t = (el.innerText || '').trim();
+                if (/^(关注|發現|发现|Following|Explore)$/i.test(t)) {
+                    anchorLeft = anchorLeft === null ? r.left : Math.min(anchorLeft, r.left);
+                }
+            }
+
+            // 找位于 Rubii Logo 右侧、“关注”左侧的纯图标按钮（眼睛图标）
+            const iconBtns = Array.from(document.querySelectorAll('button, [role="button"], div, span'))
+                .filter(el => {
+                    if (!isVisible(el)) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.top > 100 || r.left < 60 || r.left > 360) return false;
+                    if (r.width < 18 || r.width > 64 || r.height < 18 || r.height > 64) return false;
+                    if (!el.querySelector('svg')) return false;
+                    if ((el.innerText || '').trim().length > 0) return false;
+                    if (anchorLeft !== null && r.left >= anchorLeft) return false;
+                    return true;
+                });
+
+            if (iconBtns.length === 0) return false;
+
+            // 优先选 button 且最靠近“关注”左侧的那个
+            iconBtns.sort((a, b) => {
+                const aBtn = a.tagName === 'BUTTON' ? 0 : 1;
+                const bBtn = b.tagName === 'BUTTON' ? 0 : 1;
+                if (aBtn !== bBtn) return aBtn - bBtn;
+                return b.getBoundingClientRect().left - a.getBoundingClientRect().left;
+            });
+            iconBtns[0].setAttribute('data-monitor-eye-btn', '1');
+            return true;
+        }
+    """)
+
+    if not found:
+        return False
+
+    page.locator('[data-monitor-eye-btn="1"]').first.click(timeout=10000)
+    page.wait_for_timeout(1800)
+    return True
+
+
+def inspect_rubii_ratings(page) -> dict:
+    """检查内容设定菜单中 PG / PG13 / R / R+ 的勾选状态"""
+    return page.evaluate("""
+        () => {
+            document.querySelectorAll('[data-monitor-rating-item]').forEach(el => el.removeAttribute('data-monitor-rating-item'));
+            const labels = ['PG', 'PG13', 'R', 'R+'];
+            const result = {};
+            const all = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="option"], [role="menuitemcheckbox"], li, div, span'));
+
+            const isVisible = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            for (const label of labels) {
+                const leaf = all.find(el =>
+                    el.children.length === 0 &&
+                    isVisible(el) &&
+                    (el.innerText || '').trim() === label &&
+                    el.getBoundingClientRect().left < 400 &&
+                    el.getBoundingClientRect().top < 500
+                );
+                if (!leaf) continue;
+
+                let row = leaf.closest('button, [role="menuitem"], [role="option"], [role="menuitemcheckbox"], li');
+                if (!row) {
+                    let p = leaf.parentElement;
+                    for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+                        const r = p.getBoundingClientRect();
+                        if (r.width >= 80 && r.width <= 320 && r.height >= 24 && r.height <= 68) {
+                            row = p;
+                            break;
+                        }
+                    }
+                }
+                row = row || leaf;
+                row.setAttribute('data-monitor-rating-item', label);
+
+                const svgs = Array.from(row.querySelectorAll('svg')).filter(s => {
+                    const sr = s.getBoundingClientRect();
+                    const st = window.getComputedStyle(s);
+                    return sr.width > 0 && sr.height > 0 && st.opacity !== '0' && st.visibility !== 'hidden' && st.display !== 'none';
+                });
+                const ariaChecked = row.getAttribute('aria-checked');
+                const dataState = row.getAttribute('data-state');
+                let checked = false;
+                if (ariaChecked === 'true' || dataState === 'checked') {
+                    checked = true;
+                } else if (ariaChecked === 'false' || dataState === 'unchecked') {
+                    checked = false;
+                } else {
+                    checked = svgs.length > 0 || /[✓✔]/.test(row.innerText || '');
+                }
+                result[label] = { checked, svgCount: svgs.length };
+            }
+            return result;
+        }
+    """)
+
+
+def enable_rubii_r_plus(page):
+    """进入 Rubii 发现页，确保 R 和 R+ 分级全部勾选"""
+    rating_api_logs = []
+
+    def track_rating_api(response):
+        try:
+            url = response.url
+            if "rubii" in url.lower() and "/api/" in url.lower():
+                rating_api_logs.append(f"{response.request.method} {response.status} {sanitize_url_for_log(url)}")
+        except Exception:
+            pass
+
+    page.on("response", track_rating_api)
+    try:
+        page.goto("https://rubii.ai/zh/explore", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(6000)
+
+        for attempt in range(3):
+            opened = open_rubii_rating_menu(page)
+            if not opened:
+                print("[rubii] 未在发现页找到眼睛图标（内容设定入口）")
+                break
+
+            statuses = inspect_rubii_ratings(page)
+            print(f"[rubii] 第 {attempt + 1} 次检查内容设定状态: {statuses}")
+            if not statuses:
+                break
+
+            to_click = None
+            for target_rating in ("R+", "R"):
+                info = statuses.get(target_rating)
+                if info and not info.get("checked"):
+                    to_click = target_rating
+                    break
+
+            if not to_click:
+                print("[rubii] R 与 R+ 分级已全部勾选")
+                break
+
+            print(f"[rubii] 正在点击开启分级: {to_click}")
+            page.locator(f'[data-monitor-rating-item="{to_click}"]').first.click(timeout=10000)
+            page.wait_for_timeout(3500)
+
+            # 如果弹出 18+ 年龄确认弹窗，自动点确认
+            clicked_confirm = page.evaluate("""
+                () => {
+                    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="dialog"]'));
+                    const pool = dialogs.length ? dialogs.flatMap(d => Array.from(d.querySelectorAll('button'))) : [];
+                    for (const btn of pool) {
+                        const r = btn.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const t = (btn.innerText || '').trim();
+                        if (/^(确认|确定|我已满18岁|继续|开启|Confirm|Yes|Continue|I am 18\\+)$/i.test(t)) {
+                            btn.click();
+                            return t;
+                        }
+                    }
+                    return '';
+                }
+            """)
+            if clicked_confirm:
+                print(f"[rubii] 已自动确认年龄弹窗: {clicked_confirm}")
+                page.wait_for_timeout(3500)
+
+        # 打印开启后的存储键名（仅键名，不含敏感值）
+        storage_info = page.evaluate("""
+            () => ({
+                cookieNames: document.cookie.split(';').map(s => s.trim().split('=')[0]).filter(Boolean),
+                lsKeys: Object.keys(window.localStorage),
+                ssKeys: Object.keys(window.sessionStorage)
+            })
+        """)
+        print(f"[rubii] 发现页设置后存储键名: {storage_info}")
+        if rating_api_logs:
+            print("[rubii] 发现页接口记录:", list(dict.fromkeys(rating_api_logs))[:12])
+    except Exception as e:
+        print(f"[rubii] 自动开启 R+ 分级时出现异常: {e}")
+    finally:
+        page.remove_listener("response", track_rating_api)
 
 
 def click_rubii_moments_tab(page) -> str:
@@ -277,31 +507,15 @@ def click_rubii_moments_tab(page) -> str:
     return found_label
 
 
-def fetch_rubii_items(page, target_url: str):
-    rubii_api_logs = []
+def fetch_rubii_items(page, target_url: str, need_enable_r_plus: bool):
+    if need_enable_r_plus:
+        enable_rubii_r_plus(page)
 
-    def log_rubii_api(response):
-        try:
-            ctype = (response.headers.get("content-type") or "").lower()
-            if "json" in ctype and "rubii" in response.url.lower():
-                rubii_api_logs.append(f"{response.status} {response.url.split('?')[0]}")
-        except Exception:
-            pass
-
-    page.on("response", log_rubii_api)
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(8000)
     scroll_page(page, 2)
 
     not_logged_in = has_login_button(page)
-    works_hint = page.evaluate("""
-        () => {
-            const m = (document.body.innerText || '').match(/作品\\s*\\d+/);
-            return m ? m[0] : '';
-        }
-    """)
-    print(f"[rubii] 页面作品计数: {works_hint or '未检测到'}，是否检测到登录按钮: {not_logged_in}")
-
     raw_role_links = extract_page_links(page, target_url)
     role_links = {
         k: f"[角色] {v}"
@@ -325,9 +539,6 @@ def fetch_rubii_items(page, target_url: str):
     except Exception as e:
         print(f"切换 Rubii【时刻】标签失败: {e}")
         tab_status = f"角色 {len(role_links)}，切换【时刻】失败"
-
-    if rubii_api_logs:
-        print("[rubii] 接口路径预览:", list(dict.fromkeys(rubii_api_logs))[:10])
 
     items = dict(role_links)
     items.update(moment_links)
@@ -439,34 +650,43 @@ def extract_lumao_dom_cards(page, target_url: str) -> dict:
 
 def fetch_lumao_items(page, target_url: str):
     api_items = {}
-    seen_api_paths = []
-    api_sample_keys = []
+    all_lumao_apis = []
 
     def handle_response(response):
         try:
-            if response.status != 200:
+            url = response.url
+            lower_url = url.lower()
+            if not any(d in lower_url for d in ("lumao", "lm.fan", "lmaicdn")):
                 return
-            ctype = (response.headers.get("content-type") or "").lower()
-            if "json" not in ctype:
-                return
-            clean_url = response.url.split("?")[0]
-            lower_url = clean_url.lower()
-            if any(bad in lower_url for bad in (
-                "notification", "notice", "message", "announcement", "banner",
-                "config", "setting", "agreement", "login", "analytics",
-                "track", "sentry", "gtag", "worldbook", "recommend",
-                "trending", "discover", "explore", "tags", "version.json",
+            if any(lower_url.endswith(ext) for ext in (
+                ".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff", ".woff2", ".ico", ".mp4"
             )):
                 return
-            seen_api_paths.append(clean_url)
-            data = response.json()
-            found = extract_cards_from_json(data)
-            if found:
-                for k, v in found.items():
-                    if k not in api_items:
-                        api_items[k] = v
-            elif isinstance(data, dict) and len(api_sample_keys) < 5:
-                api_sample_keys.append(f"{clean_url} -> keys={list(data.keys())[:8]}")
+
+            ctype = (response.headers.get("content-type") or "").lower()
+            summary = f"{response.status} {sanitize_url_for_log(url)}"
+
+            if "json" in ctype:
+                try:
+                    data = response.json()
+                    if isinstance(data, dict):
+                        code = data.get("code", data.get("status", ""))
+                        msg = data.get("msg", data.get("message", ""))
+                        summary += f" -> code={code}, msg={str(msg)[:40]}, keys={list(data.keys())[:6]}"
+                    if response.status == 200 and not any(bad in lower_url for bad in (
+                        "notification", "notice", "message", "announcement", "banner",
+                        "config", "setting", "agreement", "login", "analytics",
+                        "worldbook", "recommend", "trending", "discover", "explore",
+                        "tags", "version.json",
+                    )):
+                        found = extract_cards_from_json(data)
+                        for k, v in found.items():
+                            if k not in api_items:
+                                api_items[k] = v
+                except Exception:
+                    pass
+
+            all_lumao_apis.append(summary)
         except Exception:
             pass
 
@@ -477,11 +697,11 @@ def fetch_lumao_items(page, target_url: str):
 
     final_url = page.url.split("?")[0]
     not_logged_in = has_login_button(page)
-    print(f"[lumao] 当前落地页: {final_url}，捕获 JSON 接口 {len(seen_api_paths)} 个，是否检测到登录按钮: {not_logged_in}")
-    if seen_api_paths:
-        print("[lumao] 接口列表预览:", list(dict.fromkeys(seen_api_paths))[:10])
-    if not api_items and api_sample_keys:
-        print("[lumao] 未自动匹配的接口结构:", api_sample_keys)
+    ls_after = page.evaluate("() => Object.keys(window.localStorage)")
+    print(f"[lumao] 当前落地页: {final_url}，登录按钮: {not_logged_in}，加载后LocalStorage键: {ls_after}")
+    print("[lumao] 全部接口日志:")
+    for line in list(dict.fromkeys(all_lumao_apis))[:20]:
+        print("  ", line)
 
     login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
 
@@ -501,17 +721,6 @@ def fetch_lumao_items(page, target_url: str):
         return dom_cards, f"（页面卡片抓取{login_hint}）"
 
     return {}, f"（未抓到角色卡，落地页：{final_url}{login_hint}）"
-
-
-def fetch_items(page, target_url: str, platform: str):
-    if platform == "rubii":
-        return fetch_rubii_items(page, target_url)
-    if platform == "lumao":
-        return fetch_lumao_items(page, target_url)
-
-    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(8000)
-    return extract_page_links(page, target_url), ""
 
 
 def format_added_lines(added: dict) -> str:
@@ -543,9 +752,13 @@ def main():
     changed = False
     startup_summary = []
     newly_added_summary = []
+    rubii_r_plus_done = False
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         contexts = {}
 
         for target in valid_targets:
@@ -558,7 +771,15 @@ def main():
 
             page = contexts[platform].new_page()
             try:
-                current_items, extra_note = fetch_items(page, url, platform)
+                if platform == "rubii":
+                    current_items, extra_note = fetch_rubii_items(page, url, not rubii_r_plus_done)
+                    rubii_r_plus_done = True
+                elif platform == "lumao":
+                    current_items, extra_note = fetch_lumao_items(page, url)
+                else:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(8000)
+                    current_items, extra_note = extract_page_links(page, url), ""
             except Exception as e:
                 print(f"抓取失败 [{name}] {url}: {e}")
                 page.close()
