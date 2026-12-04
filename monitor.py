@@ -16,7 +16,7 @@ TARGETS = [
     {
         "name": "越前 - Lumao",
         "platform": "lumao",
-        "url": "https://www.lumao.chat/profile/1786092308217",
+        "url": "https://lm.fan/s/4PlfOTb",
     },
 ]
 # ================= 下面的代码全都不用动 =================
