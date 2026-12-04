@@ -32,6 +32,10 @@ jobs:
       - name: Run monitor script
         env:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          RUBII_COOKIES: ${{ secrets.RUBII_COOKIES }}
+          RUBII_LOCALSTORAGE: ${{ secrets.RUBII_LOCALSTORAGE }}
+          LUMAO_COOKIES: ${{ secrets.LUMAO_COOKIES }}
+          LUMAO_LOCALSTORAGE: ${{ secrets.LUMAO_LOCALSTORAGE }}
         run: python monitor.py
 
       - name: Save updated state
