@@ -1,12 +1,11 @@
 import json
 import os
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import requests
 from playwright.sync_api import sync_playwright
 
 # ================= 你只需要改下面这一块 =================
-# 把双引号里的中文替换成你的备注名和作者真实主页链接
-# platform 填 "rubii"（会自动同时抓【角色】和【时刻】）或 "lumao"
+# 把双引号里的链接替换回你的作者真实主页链接
 TARGETS = [
     {
         "name": "越前 - Rubii",
@@ -28,6 +27,31 @@ PLATFORM_SECRETS = {
 
 STATE_FILE = "state.json"
 PUSHPLUS_TOKEN = os.environ.get("PUSHPLUS_TOKEN", "").strip()
+
+CARD_ID_KEYS = (
+    "id", "characterId", "character_id", "botId", "bot_id",
+    "cardId", "card_id", "charId", "char_id", "uuid",
+    "shareCode", "share_code", "shortId", "short_id", "code",
+)
+CARD_NAME_KEYS = (
+    "name", "title", "characterName", "character_name",
+    "botName", "bot_name", "cardName", "card_name",
+)
+STRONG_CARD_KEYS = {
+    "avatar", "avatarurl", "avatar_url", "cover", "coverurl", "cover_url",
+    "image", "imageurl", "image_url", "portrait", "greeting", "first_mes",
+    "firstmessage", "first_message", "persona", "chatcount", "chat_count",
+    "dialogcount", "dialog_count", "playcount", "play_count", "likecount",
+    "like_count", "collectcount", "collect_count", "nsfw", "isnsfw", "is_nsfw", "rating",
+}
+WEAK_CARD_KEYS = {"intro", "introduction", "description", "tagline", "tags", "img", "visibility"}
+
+TRANSIENT_QUERY_KEYS = {
+    "expires", "signature", "sign", "token", "t", "timestamp", "auth_key",
+    "ossaccesskeyid", "x-amz-signature", "x-amz-credential", "x-amz-date",
+    "x-amz-expires", "x-amz-security-token", "x-amz-algorithm",
+    "x-amz-signedheaders", "q-signature", "q-sign-time", "q-key-time",
+}
 
 
 def send_wechat(title: str, content: str):
@@ -98,6 +122,7 @@ def parse_auth_secret(env_name: str):
 def create_platform_context(browser, platform: str):
     context = browser.new_context(
         locale="zh-CN",
+        viewport={"width": 1440, "height": 900},
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     )
     if platform in PLATFORM_SECRETS:
@@ -128,6 +153,12 @@ def create_platform_context(browser, platform: str):
     return context
 
 
+def scroll_page(page, times: int = 2):
+    for _ in range(times):
+        page.evaluate("window.scrollBy(0, window.innerHeight)")
+        page.wait_for_timeout(1200)
+
+
 def extract_page_links(page, target_url: str) -> dict:
     raw_links = page.evaluate("""
         () => Array.from(document.querySelectorAll('a[href]')).map(a => ({
@@ -148,8 +179,21 @@ def extract_page_links(page, target_url: str) -> dict:
     return links
 
 
+def clean_image_key(url: str) -> str:
+    """去除图片链接里的临时过期签名参数，防止重复误报"""
+    parts = urlsplit(url)
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in TRANSIENT_QUERY_KEYS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+
+
 def click_rubii_moments_tab(page) -> str:
-    """在 Rubii 主页查找并标记【时刻】标签按钮，然后模拟真实点击"""
+    page.evaluate("window.scrollTo(0, 0)")
+    page.wait_for_timeout(500)
+
     found_label = page.evaluate("""
         () => {
             const pairs = [
@@ -168,7 +212,6 @@ def click_rubii_moments_tab(page) -> str:
                 return rect.width > 0 && rect.height > 0;
             };
 
-            // 优先找和“角色”挨在一起的“时刻”按钮，避免误点页面其他位置
             for (const [roleTxt, momentTxt] of pairs) {
                 const matches = candidates.filter(el =>
                     el.children.length === 0 &&
@@ -187,7 +230,6 @@ def click_rubii_moments_tab(page) -> str:
                 }
             }
 
-            // 兜底：直接找文字完全等于“时刻”的可见按钮
             for (const [, momentTxt] of pairs) {
                 const target = candidates.find(el =>
                     el.children.length === 0 &&
@@ -212,31 +254,239 @@ def click_rubii_moments_tab(page) -> str:
     return found_label
 
 
-def fetch_links(page, target_url: str, platform: str):
+def has_login_button(page) -> bool:
+    return page.evaluate("""
+        () => {
+            const els = Array.from(document.querySelectorAll('button, a'));
+            return els.some(el => {
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0 || rect.top > 120) return false;
+                const txt = (el.innerText || '').trim();
+                return /^(登录|登入|登录\\/注册|Sign in|Log in|Login)$/i.test(txt);
+            });
+        }
+    """)
+
+
+def fetch_rubii_items(page, target_url: str):
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(8000)
+    scroll_page(page, 2)
 
-    links = extract_page_links(page, target_url)
-    extra_note = ""
+    not_logged_in = has_login_button(page)
+    raw_role_links = extract_page_links(page, target_url)
+    role_links = {
+        k: f"[角色] {v}"
+        for k, v in raw_role_links.items()
+        if "/character/" in k
+    }
 
-    if platform == "rubii":
+    moment_links = {}
+    tab_status = ""
+    try:
+        clicked_tab = click_rubii_moments_tab(page)
+        if clicked_tab:
+            scroll_page(page, 2)
+            raw_moment_links = extract_page_links(page, target_url)
+            for k, v in raw_moment_links.items():
+                if ("/chat/" in k or "/moment/" in k) and k not in role_links:
+                    moment_links[k] = f"[时刻] {v}"
+            tab_status = f"角色 {len(role_links)} + 时刻 {len(moment_links)}"
+        else:
+            tab_status = f"角色 {len(role_links)}，未找到【时刻】标签"
+    except Exception as e:
+        print(f"切换 Rubii【时刻】标签失败: {e}")
+        tab_status = f"角色 {len(role_links)}，切换【时刻】失败"
+
+    items = dict(role_links)
+    items.update(moment_links)
+
+    if not items:
+        items = raw_role_links
+        tab_status = "未匹配到角色链接，已回退全量链接"
+
+    login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
+    return items, f"（{tab_status}{login_hint}）"
+
+
+def extract_cards_from_json(obj, depth: int = 0) -> dict:
+    """从后台 API 返回的 JSON 中自动识别角色卡列表"""
+    if depth > 6:
+        return {}
+    found = {}
+
+    if isinstance(obj, list):
+        for elem in obj:
+            if not isinstance(elem, dict):
+                continue
+            card_id = None
+            for k in CARD_ID_KEYS:
+                val = elem.get(k)
+                if isinstance(val, (str, int)) and str(val).strip():
+                    card_id = str(val).strip()
+                    break
+            card_name = None
+            for k in CARD_NAME_KEYS:
+                val = elem.get(k)
+                if isinstance(val, str) and val.strip():
+                    card_name = val.strip().replace("\n", " ")[:60]
+                    break
+            if card_id and card_name:
+                lower_keys = {str(k).lower() for k in elem.keys()}
+                has_strong = bool(lower_keys & STRONG_CARD_KEYS)
+                weak_hits = len(lower_keys & WEAK_CARD_KEYS)
+                if has_strong or weak_hits >= 2:
+                    found[f"lumao:card:{card_id}"] = card_name
+
+        if not found:
+            for elem in obj:
+                if isinstance(elem, (dict, list)):
+                    found.update(extract_cards_from_json(elem, depth + 1))
+        return found
+
+    if isinstance(obj, dict):
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found.update(extract_cards_from_json(v, depth + 1))
+    return found
+
+
+def extract_lumao_dom_cards(page, target_url: str) -> dict:
+    """兜底方案：从页面可见的角色卡片图片和标题中提取"""
+    raw_cards = page.evaluate("""
+        () => {
+            const results = [];
+            const seen = new Set();
+            const vw = window.innerWidth || 1440;
+            const imgs = Array.from(document.querySelectorAll('img'));
+
+            for (const img of imgs) {
+                const src = img.currentSrc || img.getAttribute('src') || '';
+                if (!src || src.startsWith('data:') || src.endsWith('.svg')) continue;
+                if (img.closest('header, nav, footer, aside')) continue;
+
+                const rect = img.getBoundingClientRect();
+                if (rect.width < 70 || rect.height < 70) continue;
+
+                let card = img.parentElement;
+                for (let i = 0; i < 4 && card; i++) {
+                    const cr = card.getBoundingClientRect();
+                    const text = (card.innerText || '').trim();
+                    if (text.length >= 2 && cr.width < vw * 0.65 && cr.height < 700) {
+                        break;
+                    }
+                    card = card.parentElement;
+                }
+                if (!card) continue;
+
+                const cr = card.getBoundingClientRect();
+                if (cr.width >= vw * 0.7) continue;
+
+                const heading = card.querySelector('h1, h2, h3, h4, h5');
+                let title = heading ? (heading.innerText || '').trim() : '';
+                if (!title) {
+                    const lines = (card.innerText || '')
+                        .split('\\n')
+                        .map(s => s.trim())
+                        .filter(s => s.length >= 2 && s.length <= 45 && !/^[\\d.,kKwW万亿]+$/.test(s));
+                    title = lines[0] || img.getAttribute('alt') || '未命名角色';
+                }
+                if (!seen.has(src)) {
+                    seen.add(src);
+                    results.push({ src, title: title.slice(0, 60) });
+                }
+            }
+            return results;
+        }
+    """)
+
+    cards = {}
+    for item in raw_cards:
+        full_src = urljoin(target_url, item["src"])
+        stable_key = f"lumao:img:{clean_image_key(full_src)}"
+        cards[stable_key] = item["title"]
+    return cards
+
+
+def fetch_lumao_items(page, target_url: str):
+    api_items = {}
+    seen_api_paths = []
+
+    def handle_response(response):
         try:
-            clicked_tab = click_rubii_moments_tab(page)
-            if clicked_tab:
-                moment_links = extract_page_links(page, target_url)
-                added_count = 0
-                for k, v in moment_links.items():
-                    if k not in links:
-                        links[k] = f"[时刻] {v}"
-                        added_count += 1
-                extra_note = f"（已自动切到【{clicked_tab}】，新增 {added_count} 个链接）"
-            else:
-                extra_note = "（未找到【时刻】标签，仅抓取了默认页）"
-        except Exception as e:
-            print(f"切换 Rubii【时刻】标签失败: {e}")
-            extra_note = "（切换【时刻】失败，仅抓取了默认页）"
+            if response.status != 200:
+                return
+            ctype = (response.headers.get("content-type") or "").lower()
+            if "json" not in ctype:
+                return
+            clean_url = response.url.split("?")[0]
+            lower_url = clean_url.lower()
+            if any(bad in lower_url for bad in (
+                "notification", "notice", "message", "announcement", "banner",
+                "config", "setting", "agreement", "login", "analytics",
+                "track", "sentry", "gtag", "worldbook", "recommend",
+                "trending", "discover", "explore",
+            )):
+                return
+            seen_api_paths.append(clean_url)
+            data = response.json()
+            found = extract_cards_from_json(data)
+            for k, v in found.items():
+                if k not in api_items:
+                    api_items[k] = v
+        except Exception:
+            pass
 
-    return links, extra_note
+    page.on("response", handle_response)
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(8000)
+    scroll_page(page, 2)
+
+    final_url = page.url.split("?")[0]
+    not_logged_in = has_login_button(page)
+    print(f"[lumao] 当前落地页: {final_url}，捕获 JSON 接口 {len(seen_api_paths)} 个")
+    if seen_api_paths:
+        print("[lumao] 接口列表预览:", list(dict.fromkeys(seen_api_paths))[:8])
+
+    login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
+
+    if api_items:
+        return api_items, f"（接口抓取{login_hint}）"
+
+    all_links = extract_page_links(page, final_url)
+    char_links = {
+        k: v for k, v in all_links.items()
+        if any(p in k for p in ("/character/", "/char/", "/bot/", "/chat/", "/card/", "/role/", "/detail/", "/c/"))
+    }
+    if char_links:
+        return char_links, f"（链接抓取{login_hint}）"
+
+    dom_cards = extract_lumao_dom_cards(page, final_url)
+    if dom_cards:
+        return dom_cards, f"（页面卡片抓取{login_hint}）"
+
+    return {}, f"（未抓到角色卡，落地页：{final_url}{login_hint}）"
+
+
+def fetch_items(page, target_url: str, platform: str):
+    if platform == "rubii":
+        return fetch_rubii_items(page, target_url)
+    if platform == "lumao":
+        return fetch_lumao_items(page, target_url)
+
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(8000)
+    return extract_page_links(page, target_url), ""
+
+
+def format_added_lines(added: dict) -> str:
+    lines = []
+    for key, title in added.items():
+        if key.startswith("http"):
+            lines.append(f"【{title}】\n{key}")
+        else:
+            lines.append(f"【{title}】")
+    return "\n\n".join(lines)
 
 
 def main():
@@ -273,38 +523,37 @@ def main():
 
             page = contexts[platform].new_page()
             try:
-                current_links, extra_note = fetch_links(page, url, platform)
+                current_items, extra_note = fetch_items(page, url, platform)
             except Exception as e:
                 print(f"抓取失败 [{name}] {url}: {e}")
                 page.close()
                 continue
             page.close()
 
-            sample_titles = list(current_links.values())[:5]
-            print(f"抓取成功 [{name}]，共 {len(current_links)} 个链接{extra_note}，示例：{sample_titles}")
-            info_line = f"• {name}\n  共 {len(current_links)} 个链接{extra_note}\n  示例：{', '.join(sample_titles[:3])}"
+            sample_titles = list(current_items.values())[:5]
+            print(f"抓取成功 [{name}]，共 {len(current_items)} 项{extra_note}，示例：{sample_titles}")
+            info_line = f"• {name}\n  共 {len(current_items)} 个作品{extra_note}\n  示例：{', '.join(sample_titles[:3]) or '无'}"
             startup_summary.append(info_line)
 
             if first_run:
-                new_state[url] = current_links
+                new_state[url] = current_items
                 changed = True
                 continue
 
             if url not in old_state:
-                new_state[url] = current_links
+                new_state[url] = current_items
                 newly_added_summary.append(info_line)
                 changed = True
                 continue
 
-            prev_links = old_state.get(url, {})
-            added = {k: v for k, v in current_links.items() if k not in prev_links}
+            prev_items = old_state.get(url, {})
+            added = {k: v for k, v in current_items.items() if k not in prev_items}
 
             if added:
-                lines = [f"【{title}】\n{link}" for link, title in added.items()]
-                msg = f"作者：{name}\n主页：{url}\n\n发现 {len(added)} 条新内容：\n\n" + "\n\n".join(lines)
+                msg = f"作者：{name}\n主页：{url}\n\n发现 {len(added)} 条新内容：\n\n" + format_added_lines(added)
                 send_wechat(f"【{name}】疑似发新角色卡了！", msg)
-                merged = dict(prev_links)
-                merged.update(current_links)
+                merged = dict(prev_items)
+                merged.update(current_items)
                 new_state[url] = merged
                 changed = True
 
