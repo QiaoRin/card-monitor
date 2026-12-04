@@ -4,11 +4,27 @@ from urllib.parse import urljoin
 import requests
 from playwright.sync_api import sync_playwright
 
-# 把下面双引号里的内容替换成作者真实的主页链接
-URLS = [
-    "https://rubii.ai/profile/%E4%B8%8D%E6%B0%94%E4%B8%8D%E6%B0%94__7f720b6f-d689-4b10-bca7-1b5e05871f32",
-    "https://www.lumao.chat/profile/1786092308217",
+# ================= 你只需要改下面这一块 =================
+# 把双引号里的中文替换成你自己的备注名和作者真实主页链接
+# platform 填 "rubii" 或 "lumao"（其他不用登录的网站填 "none"）
+TARGETS = [
+    {
+        "name": "越前 - Rubii",
+        "platform": "rubii",
+        "url": "https://rubii.ai/profile/%E4%B8%8D%E6%B0%94%E4%B8%8D%E6%B0%94__7f720b6f-d689-4b10-bca7-1b5e05871f32",
+    },
+    {
+        "name": "越前 - Lumao",
+        "platform": "lumao",
+        "url": "https://www.lumao.chat/profile/1786092308217",
+    },
 ]
+# ================= 下面的代码全都不用动 =================
+
+PLATFORM_SECRETS = {
+    "rubii": ("RUBII_COOKIES", "RUBII_LOCALSTORAGE"),
+    "lumao": ("LUMAO_COOKIES", "LUMAO_LOCALSTORAGE"),
+}
 
 STATE_FILE = "state.json"
 PUSHPLUS_TOKEN = os.environ.get("PUSHPLUS_TOKEN", "").strip()
@@ -31,17 +47,7 @@ def send_wechat(title: str, content: str):
     print("PushPlus 响应:", resp.text)
 
 
-def load_rubii_cookies() -> list:
-    """将 Cookie-Editor 导出的 JSON 转换为 Playwright 标准格式"""
-    raw = os.environ.get("RUBII_COOKIES", "").strip()
-    if not raw:
-        return []
-    try:
-        items = json.loads(raw)
-    except Exception as e:
-        print(f"RUBII_COOKIES 解析失败，请检查是否完整复制了 JSON: {e}")
-        return []
-
+def clean_cookies(items: list) -> list:
     same_site_map = {
         "strict": "Strict",
         "lax": "Lax",
@@ -72,17 +78,54 @@ def load_rubii_cookies() -> list:
     return cleaned
 
 
-def load_rubii_localstorage() -> dict:
-    """可选：读取 Rubii 的 LocalStorage 登录态或 18+ 偏好"""
-    raw = os.environ.get("RUBII_LOCALSTORAGE", "").strip()
+def parse_auth_secret(env_name: str):
+    """自动识别密钥格式：[...] 当作 Cookie，{...} 当作 LocalStorage"""
+    raw = os.environ.get(env_name, "").strip()
     if not raw:
-        return {}
+        return [], {}
     try:
         data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
     except Exception as e:
-        print(f"RUBII_LOCALSTORAGE 解析失败: {e}")
-        return {}
+        print(f"{env_name} 解析失败，请检查是否完整复制了 JSON: {e}")
+        return [], {}
+
+    if isinstance(data, list):
+        return clean_cookies(data), {}
+    if isinstance(data, dict):
+        return [], data
+    return [], {}
+
+
+def create_platform_context(browser, platform: str):
+    context = browser.new_context(
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    if platform in PLATFORM_SECRETS:
+        all_cookies = []
+        all_ls = {}
+        for env_name in PLATFORM_SECRETS[platform]:
+            cookies, ls_data = parse_auth_secret(env_name)
+            all_cookies.extend(cookies)
+            all_ls.update(ls_data)
+
+        if all_cookies:
+            context.add_cookies(all_cookies)
+            print(f"[{platform}] 已加载 {len(all_cookies)} 条 Cookie")
+
+        if all_ls:
+            ls_json = json.dumps(all_ls, ensure_ascii=False)
+            context.add_init_script(f"""
+                try {{
+                    if (window === window.top && window.location.protocol.startsWith("http")) {{
+                        const lsData = {ls_json};
+                        for (const [k, v] of Object.entries(lsData)) {{
+                            window.localStorage.setItem(k, String(v));
+                        }}
+                    }}
+                }} catch (e) {{}}
+            """)
+            print(f"[{platform}] 已配置 {len(all_ls)} 条 LocalStorage")
+    return context
 
 
 def fetch_links(page, target_url: str) -> dict:
@@ -109,9 +152,11 @@ def fetch_links(page, target_url: str) -> dict:
 
 
 def main():
-    valid_urls = [u.strip() for u in URLS if u.strip().startswith("http")]
-    if not valid_urls:
-        print("错误：请先在 monitor.py 的 URLS 里填入真实网址")
+    valid_targets = [
+        t for t in TARGETS if isinstance(t, dict) and str(t.get("url", "")).strip().startswith("http")
+    ]
+    if not valid_targets:
+        print("错误：请先在 monitor.py 顶部的 TARGETS 中填入以 http/https 开头的真实网址")
         return
 
     first_run = not os.path.exists(STATE_FILE)
@@ -124,49 +169,42 @@ def main():
     new_state = dict(old_state)
     changed = False
     startup_summary = []
+    newly_added_summary = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
+        contexts = {}
 
-        cookies = load_rubii_cookies()
-        if cookies:
-            context.add_cookies(cookies)
-            print(f"已加载 {len(cookies)} 条 Rubii Cookie")
+        for target in valid_targets:
+            name = str(target.get("name") or target["url"]).strip()
+            platform = str(target.get("platform", "none")).strip().lower()
+            url = str(target["url"]).strip()
 
-        ls_data = load_rubii_localstorage()
-        if ls_data:
-            ls_json = json.dumps(ls_data, ensure_ascii=False)
-            context.add_init_script(f"""
-                if (window.location.hostname.includes("rubii")) {{
-                    const lsData = {ls_json};
-                    for (const [k, v] of Object.entries(lsData)) {{
-                        window.localStorage.setItem(k, String(v));
-                    }}
-                }}
-            """)
-            print(f"已配置 {len(ls_data)} 条 Rubii LocalStorage")
+            if platform not in contexts:
+                contexts[platform] = create_platform_context(browser, platform)
 
-        page = context.new_page()
-
-        for url in valid_urls:
+            page = contexts[platform].new_page()
             try:
                 current_links = fetch_links(page, url)
             except Exception as e:
-                print(f"抓取失败 {url}: {e}")
+                print(f"抓取失败 [{name}] {url}: {e}")
+                page.close()
+                continue
+            page.close()
+
+            sample_titles = list(current_links.values())[:5]
+            print(f"抓取成功 [{name}]，共 {len(current_links)} 个链接，示例：{sample_titles}")
+            info_line = f"• {name}\n  共 {len(current_links)} 个链接（示例：{', '.join(sample_titles[:3])}）"
+            startup_summary.append(info_line)
+
+            if first_run:
+                new_state[url] = current_links
+                changed = True
                 continue
 
-            print(f"抓取成功 {url}，共发现 {len(current_links)} 个链接")
-            sample_titles = list(current_links.values())[:6]
-            print("部分抓取标题预览:", sample_titles)
-            startup_summary.append(
-                f"• {url}\n  共 {len(current_links)} 个链接\n  示例：{', '.join(sample_titles[:4])}"
-            )
-
-            if first_run or url not in old_state:
+            if url not in old_state:
                 new_state[url] = current_links
+                newly_added_summary.append(info_line)
                 changed = True
                 continue
 
@@ -175,17 +213,21 @@ def main():
 
             if added:
                 lines = [f"【{title}】\n{link}" for link, title in added.items()]
-                msg = f"监测主页：{url}\n\n发现 {len(added)} 条新内容：\n\n" + "\n\n".join(lines)
-                send_wechat("作者疑似发新角色卡了！", msg)
+                msg = f"作者：{name}\n主页：{url}\n\n发现 {len(added)} 条新内容：\n\n" + "\n\n".join(lines)
+                send_wechat(f"【{name}】发新角色卡了！", msg)
                 merged = dict(prev_links)
                 merged.update(current_links)
                 new_state[url] = merged
                 changed = True
 
+        for ctx in contexts.values():
+            ctx.close()
         browser.close()
 
     if first_run and startup_summary:
-        send_wechat("角色卡监控已启动（已载入登录态）", "\n\n".join(startup_summary))
+        send_wechat("角色卡监控已启动", "\n\n".join(startup_summary))
+    elif newly_added_summary:
+        send_wechat("已新增监控目标", "以下新加入的作者已完成首次巡检：\n\n" + "\n\n".join(newly_added_summary))
 
     if changed:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
