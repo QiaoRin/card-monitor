@@ -4,8 +4,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import requests
 from playwright.sync_api import sync_playwright
 
-# ================= 你只需要改下面这一块 =================
-# 把双引号里的链接替换回你的作者真实主页链接
+# ================= 监控目标配置区 =================
 TARGETS = [
     {
         "name": "越前 - Rubii",
@@ -15,7 +14,7 @@ TARGETS = [
     {
         "name": "越前 - Lumao",
         "platform": "lumao",
-        "url": "https://lm.fan/s/4PlfOTb",
+        "url": "https://www.lumao.chat/profile/1786092308217",
     },
 ]
 # ================= 下面的代码全都不用动 =================
@@ -30,16 +29,18 @@ PUSHPLUS_TOKEN = os.environ.get("PUSHPLUS_TOKEN", "").strip()
 
 CARD_ID_KEYS = (
     "id", "characterId", "character_id", "botId", "bot_id",
-    "cardId", "card_id", "charId", "char_id", "uuid",
-    "shareCode", "share_code", "shortId", "short_id", "code",
+    "cardId", "card_id", "charId", "char_id", "roleId", "role_id",
+    "uuid", "shareCode", "share_code", "shortId", "short_id", "code",
 )
 CARD_NAME_KEYS = (
-    "name", "title", "characterName", "character_name",
+    "name", "title", "nickname", "characterName", "character_name",
     "botName", "bot_name", "cardName", "card_name",
+    "roleName", "role_name", "charName", "char_name",
 )
 STRONG_CARD_KEYS = {
     "avatar", "avatarurl", "avatar_url", "cover", "coverurl", "cover_url",
-    "image", "imageurl", "image_url", "portrait", "greeting", "first_mes",
+    "image", "imageurl", "image_url", "portrait", "pic", "thumb", "thumbnail",
+    "headimg", "head_img", "icon", "greeting", "first_mes",
     "firstmessage", "first_message", "persona", "chatcount", "chat_count",
     "dialogcount", "dialog_count", "playcount", "play_count", "likecount",
     "like_count", "collectcount", "collect_count", "nsfw", "isnsfw", "is_nsfw", "rating",
@@ -82,13 +83,21 @@ def clean_cookies(items: list) -> list:
     for c in items:
         if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
             continue
+        name = str(c["name"])
+        domain = str(c["domain"])
+        path = str(c.get("path", "/"))
+        secure = bool(c.get("secure", False))
+        if name.startswith("__Host-"):
+            domain = domain.lstrip(".")
+            path = "/"
+            secure = True
         cookie = {
-            "name": str(c["name"]),
+            "name": name,
             "value": str(c.get("value", "")),
-            "domain": str(c["domain"]),
-            "path": str(c.get("path", "/")),
+            "domain": domain,
+            "path": path,
             "httpOnly": bool(c.get("httpOnly", False)),
-            "secure": bool(c.get("secure", False)),
+            "secure": secure,
         }
         exp = c.get("expirationDate", c.get("expires"))
         if isinstance(exp, (int, float)) and exp > 0:
@@ -135,7 +144,8 @@ def create_platform_context(browser, platform: str):
 
         if all_cookies:
             context.add_cookies(all_cookies)
-            print(f"[{platform}] 已加载 {len(all_cookies)} 条 Cookie")
+            cookie_names = [f"{c['name']}({c['domain']})" for c in all_cookies]
+            print(f"[{platform}] 已加载 {len(all_cookies)} 条 Cookie，键名: {cookie_names}")
 
         if all_ls:
             ls_json = json.dumps(all_ls, ensure_ascii=False)
@@ -149,7 +159,7 @@ def create_platform_context(browser, platform: str):
                     }}
                 }} catch (e) {{}}
             """)
-            print(f"[{platform}] 已配置 {len(all_ls)} 条 LocalStorage")
+            print(f"[{platform}] 已配置 {len(all_ls)} 条 LocalStorage，键名: {list(all_ls.keys())}")
     return context
 
 
@@ -180,7 +190,6 @@ def extract_page_links(page, target_url: str) -> dict:
 
 
 def clean_image_key(url: str) -> str:
-    """去除图片链接里的临时过期签名参数，防止重复误报"""
     parts = urlsplit(url)
     kept = [
         (k, v)
@@ -188,6 +197,20 @@ def clean_image_key(url: str) -> str:
         if k.lower() not in TRANSIENT_QUERY_KEYS
     ]
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+
+
+def has_login_button(page) -> bool:
+    return page.evaluate("""
+        () => {
+            const els = Array.from(document.querySelectorAll('button, a'));
+            return els.some(el => {
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                const txt = (el.innerText || '').trim();
+                return /^(登录|登入|登录\\/注册|Sign in|Log in|Login)$/i.test(txt);
+            });
+        }
+    """)
 
 
 def click_rubii_moments_tab(page) -> str:
@@ -254,26 +277,31 @@ def click_rubii_moments_tab(page) -> str:
     return found_label
 
 
-def has_login_button(page) -> bool:
-    return page.evaluate("""
-        () => {
-            const els = Array.from(document.querySelectorAll('button, a'));
-            return els.some(el => {
-                const rect = el.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0 || rect.top > 120) return false;
-                const txt = (el.innerText || '').trim();
-                return /^(登录|登入|登录\\/注册|Sign in|Log in|Login)$/i.test(txt);
-            });
-        }
-    """)
-
-
 def fetch_rubii_items(page, target_url: str):
+    rubii_api_logs = []
+
+    def log_rubii_api(response):
+        try:
+            ctype = (response.headers.get("content-type") or "").lower()
+            if "json" in ctype and "rubii" in response.url.lower():
+                rubii_api_logs.append(f"{response.status} {response.url.split('?')[0]}")
+        except Exception:
+            pass
+
+    page.on("response", log_rubii_api)
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(8000)
     scroll_page(page, 2)
 
     not_logged_in = has_login_button(page)
+    works_hint = page.evaluate("""
+        () => {
+            const m = (document.body.innerText || '').match(/作品\\s*\\d+/);
+            return m ? m[0] : '';
+        }
+    """)
+    print(f"[rubii] 页面作品计数: {works_hint or '未检测到'}，是否检测到登录按钮: {not_logged_in}")
+
     raw_role_links = extract_page_links(page, target_url)
     role_links = {
         k: f"[角色] {v}"
@@ -298,6 +326,9 @@ def fetch_rubii_items(page, target_url: str):
         print(f"切换 Rubii【时刻】标签失败: {e}")
         tab_status = f"角色 {len(role_links)}，切换【时刻】失败"
 
+    if rubii_api_logs:
+        print("[rubii] 接口路径预览:", list(dict.fromkeys(rubii_api_logs))[:10])
+
     items = dict(role_links)
     items.update(moment_links)
 
@@ -310,7 +341,6 @@ def fetch_rubii_items(page, target_url: str):
 
 
 def extract_cards_from_json(obj, depth: int = 0) -> dict:
-    """从后台 API 返回的 JSON 中自动识别角色卡列表"""
     if depth > 6:
         return {}
     found = {}
@@ -352,7 +382,6 @@ def extract_cards_from_json(obj, depth: int = 0) -> dict:
 
 
 def extract_lumao_dom_cards(page, target_url: str) -> dict:
-    """兜底方案：从页面可见的角色卡片图片和标题中提取"""
     raw_cards = page.evaluate("""
         () => {
             const results = [];
@@ -411,6 +440,7 @@ def extract_lumao_dom_cards(page, target_url: str) -> dict:
 def fetch_lumao_items(page, target_url: str):
     api_items = {}
     seen_api_paths = []
+    api_sample_keys = []
 
     def handle_response(response):
         try:
@@ -425,15 +455,18 @@ def fetch_lumao_items(page, target_url: str):
                 "notification", "notice", "message", "announcement", "banner",
                 "config", "setting", "agreement", "login", "analytics",
                 "track", "sentry", "gtag", "worldbook", "recommend",
-                "trending", "discover", "explore",
+                "trending", "discover", "explore", "tags", "version.json",
             )):
                 return
             seen_api_paths.append(clean_url)
             data = response.json()
             found = extract_cards_from_json(data)
-            for k, v in found.items():
-                if k not in api_items:
-                    api_items[k] = v
+            if found:
+                for k, v in found.items():
+                    if k not in api_items:
+                        api_items[k] = v
+            elif isinstance(data, dict) and len(api_sample_keys) < 5:
+                api_sample_keys.append(f"{clean_url} -> keys={list(data.keys())[:8]}")
         except Exception:
             pass
 
@@ -444,9 +477,11 @@ def fetch_lumao_items(page, target_url: str):
 
     final_url = page.url.split("?")[0]
     not_logged_in = has_login_button(page)
-    print(f"[lumao] 当前落地页: {final_url}，捕获 JSON 接口 {len(seen_api_paths)} 个")
+    print(f"[lumao] 当前落地页: {final_url}，捕获 JSON 接口 {len(seen_api_paths)} 个，是否检测到登录按钮: {not_logged_in}")
     if seen_api_paths:
-        print("[lumao] 接口列表预览:", list(dict.fromkeys(seen_api_paths))[:8])
+        print("[lumao] 接口列表预览:", list(dict.fromkeys(seen_api_paths))[:10])
+    if not api_items and api_sample_keys:
+        print("[lumao] 未自动匹配的接口结构:", api_sample_keys)
 
     login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
 
