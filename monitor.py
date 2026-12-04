@@ -5,8 +5,8 @@ import requests
 from playwright.sync_api import sync_playwright
 
 # ================= 你只需要改下面这一块 =================
-# 把双引号里的中文替换成你自己的备注名和作者真实主页链接
-# platform 填 "rubii" 或 "lumao"（其他不用登录的网站填 "none"）
+# 把双引号里的中文替换成你的备注名和作者真实主页链接
+# platform 填 "rubii"（会自动同时抓【角色】和【时刻】）或 "lumao"
 TARGETS = [
     {
         "name": "越前 - Rubii",
@@ -79,7 +79,6 @@ def clean_cookies(items: list) -> list:
 
 
 def parse_auth_secret(env_name: str):
-    """自动识别密钥格式：[...] 当作 Cookie，{...} 当作 LocalStorage"""
     raw = os.environ.get(env_name, "").strip()
     if not raw:
         return [], {}
@@ -98,7 +97,8 @@ def parse_auth_secret(env_name: str):
 
 def create_platform_context(browser, platform: str):
     context = browser.new_context(
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        locale="zh-CN",
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     )
     if platform in PLATFORM_SECRETS:
         all_cookies = []
@@ -128,10 +128,7 @@ def create_platform_context(browser, platform: str):
     return context
 
 
-def fetch_links(page, target_url: str) -> dict:
-    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(8000)
-
+def extract_page_links(page, target_url: str) -> dict:
     raw_links = page.evaluate("""
         () => Array.from(document.querySelectorAll('a[href]')).map(a => ({
             href: a.getAttribute('href') || '',
@@ -151,12 +148,103 @@ def fetch_links(page, target_url: str) -> dict:
     return links
 
 
+def click_rubii_moments_tab(page) -> str:
+    """在 Rubii 主页查找并标记【时刻】标签按钮，然后模拟真实点击"""
+    found_label = page.evaluate("""
+        () => {
+            const pairs = [
+                ["角色", "时刻"],
+                ["角色", "時刻"],
+                ["Characters", "Moments"],
+                ["Character", "Moment"],
+                ["Characters", "Scenes"]
+            ];
+            const candidates = Array.from(
+                document.querySelectorAll('button, [role="tab"], div, span, a, li')
+            );
+            const getText = (el) => (el.innerText || el.textContent || '').trim();
+            const isVisible = (el) => {
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+
+            // 优先找和“角色”挨在一起的“时刻”按钮，避免误点页面其他位置
+            for (const [roleTxt, momentTxt] of pairs) {
+                const matches = candidates.filter(el =>
+                    el.children.length === 0 &&
+                    getText(el) === momentTxt &&
+                    isVisible(el)
+                );
+                for (const el of matches) {
+                    let p = el.parentElement;
+                    for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+                        if (getText(p).includes(roleTxt)) {
+                            const clickable = el.closest('button, [role="tab"], a') || el;
+                            clickable.setAttribute('data-monitor-moment-tab', '1');
+                            return momentTxt;
+                        }
+                    }
+                }
+            }
+
+            // 兜底：直接找文字完全等于“时刻”的可见按钮
+            for (const [, momentTxt] of pairs) {
+                const target = candidates.find(el =>
+                    el.children.length === 0 &&
+                    getText(el) === momentTxt &&
+                    isVisible(el)
+                );
+                if (target) {
+                    const clickable = target.closest('button, [role="tab"], a') || target;
+                    clickable.setAttribute('data-monitor-moment-tab', '1');
+                    return momentTxt;
+                }
+            }
+            return "";
+        }
+    """)
+
+    if not found_label:
+        return ""
+
+    page.locator('[data-monitor-moment-tab="1"]').first.click(timeout=10000)
+    page.wait_for_timeout(6000)
+    return found_label
+
+
+def fetch_links(page, target_url: str, platform: str):
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(8000)
+
+    links = extract_page_links(page, target_url)
+    extra_note = ""
+
+    if platform == "rubii":
+        try:
+            clicked_tab = click_rubii_moments_tab(page)
+            if clicked_tab:
+                moment_links = extract_page_links(page, target_url)
+                added_count = 0
+                for k, v in moment_links.items():
+                    if k not in links:
+                        links[k] = f"[时刻] {v}"
+                        added_count += 1
+                extra_note = f"（已自动切到【{clicked_tab}】，新增 {added_count} 个链接）"
+            else:
+                extra_note = "（未找到【时刻】标签，仅抓取了默认页）"
+        except Exception as e:
+            print(f"切换 Rubii【时刻】标签失败: {e}")
+            extra_note = "（切换【时刻】失败，仅抓取了默认页）"
+
+    return links, extra_note
+
+
 def main():
     valid_targets = [
         t for t in TARGETS if isinstance(t, dict) and str(t.get("url", "")).strip().startswith("http")
     ]
     if not valid_targets:
-        print("错误：请先在 monitor.py 顶部的 TARGETS 中填入以 http/https 开头的真实网址")
+        print("错误：请先在 monitor.py 顶部的 TARGETS 中填入真实网址")
         return
 
     first_run = not os.path.exists(STATE_FILE)
@@ -185,7 +273,7 @@ def main():
 
             page = contexts[platform].new_page()
             try:
-                current_links = fetch_links(page, url)
+                current_links, extra_note = fetch_links(page, url, platform)
             except Exception as e:
                 print(f"抓取失败 [{name}] {url}: {e}")
                 page.close()
@@ -193,8 +281,8 @@ def main():
             page.close()
 
             sample_titles = list(current_links.values())[:5]
-            print(f"抓取成功 [{name}]，共 {len(current_links)} 个链接，示例：{sample_titles}")
-            info_line = f"• {name}\n  共 {len(current_links)} 个链接（示例：{', '.join(sample_titles[:3])}）"
+            print(f"抓取成功 [{name}]，共 {len(current_links)} 个链接{extra_note}，示例：{sample_titles}")
+            info_line = f"• {name}\n  共 {len(current_links)} 个链接{extra_note}\n  示例：{', '.join(sample_titles[:3])}"
             startup_summary.append(info_line)
 
             if first_run:
@@ -214,7 +302,7 @@ def main():
             if added:
                 lines = [f"【{title}】\n{link}" for link, title in added.items()]
                 msg = f"作者：{name}\n主页：{url}\n\n发现 {len(added)} 条新内容：\n\n" + "\n\n".join(lines)
-                send_wechat(f"【{name}】发新角色卡了！", msg)
+                send_wechat(f"【{name}】疑似发新角色卡了！", msg)
                 merged = dict(prev_links)
                 merged.update(current_links)
                 new_state[url] = merged
