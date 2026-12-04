@@ -24,6 +24,10 @@ PLATFORM_SECRETS = {
     "rubii": ("RUBII_COOKIES", "RUBII_LOCALSTORAGE"),
     "lumao": ("LUMAO_COOKIES", "LUMAO_LOCALSTORAGE"),
 }
+PLATFORM_DOMAINS = {
+    "rubii": (".rubii.ai", "rubii.ai"),
+    "lumao": (".lumao.chat", "www.lumao.chat"),
+}
 
 STATE_FILE = "state.json"
 PUSHPLUS_TOKEN = os.environ.get("PUSHPLUS_TOKEN", "").strip()
@@ -125,21 +129,43 @@ def clean_cookies(items: list) -> list:
     return cleaned
 
 
-def parse_auth_secret(env_name: str):
+def parse_auth_secret(env_name: str, default_domain: str = "", default_host: str = ""):
+    """支持三种格式：Cookie-Editor JSON、LocalStorage JSON、或 F12 复制的原始 Cookie 文本"""
     raw = os.environ.get(env_name, "").strip()
     if not raw:
         return [], {}
     try:
         data = json.loads(raw)
-    except Exception as e:
-        print(f"{env_name} 解析失败，请检查是否完整复制了 JSON: {e}")
+        if isinstance(data, list):
+            return clean_cookies(data), {}
+        if isinstance(data, dict):
+            return [], data
         return [], {}
-
-    if isinstance(data, list):
-        return clean_cookies(data), {}
-    if isinstance(data, dict):
-        return [], data
-    return [], {}
+    except Exception:
+        if "=" in raw and default_domain:
+            text = raw.strip()
+            if text.lower().startswith("cookie:"):
+                text = text.split(":", 1)[1].strip()
+            parsed = []
+            for part in text.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if not k:
+                    continue
+                domain = default_host if (k.startswith("__Host-") and default_host) else default_domain
+                parsed.append({
+                    "name": k,
+                    "value": v,
+                    "domain": domain,
+                    "path": "/",
+                    "secure": True,
+                })
+            if parsed:
+                return parsed, {}
+        print(f"{env_name} 解析失败，请检查是否完整复制")
+        return [], {}
 
 
 def create_platform_context(browser, platform: str):
@@ -153,12 +179,33 @@ def create_platform_context(browser, platform: str):
     )
 
     if platform in PLATFORM_SECRETS:
+        default_domain, default_host = PLATFORM_DOMAINS.get(platform, ("", ""))
         all_cookies = []
         all_ls = {}
         for env_name in PLATFORM_SECRETS[platform]:
-            cookies, ls_data = parse_auth_secret(env_name)
+            cookies, ls_data = parse_auth_secret(env_name, default_domain, default_host)
             all_cookies.extend(cookies)
             all_ls.update(ls_data)
+
+        # Lumao 未单独填 Cookie 时，自动把 LocalStorage 里的 jwt 同步写入 Cookie
+        if platform == "lumao" and not all_cookies and "jwt" in all_ls:
+            raw_jwt = str(all_ls["jwt"]).strip()
+            try:
+                unquoted = json.loads(raw_jwt)
+                if isinstance(unquoted, str) and unquoted.strip():
+                    raw_jwt = unquoted.strip()
+            except Exception:
+                raw_jwt = raw_jwt.strip('"')
+            if raw_jwt:
+                for cname in ("jwt", "token"):
+                    all_cookies.append({
+                        "name": cname,
+                        "value": raw_jwt,
+                        "domain": ".lumao.chat",
+                        "path": "/",
+                        "secure": True,
+                    })
+                print("[lumao] 未检测到单独 Cookie，已自动将 LocalStorage 中的 jwt 同步写入 Cookie")
 
         if all_cookies:
             context.add_cookies(all_cookies)
@@ -236,7 +283,6 @@ def has_login_button(page) -> bool:
 
 
 def open_rubii_rating_menu(page) -> bool:
-    """在 Rubii 发现页左上角找到并点击眼睛图标，打开【内容设定】下拉菜单"""
     already_open = page.evaluate("""
         () => {
             const txt = document.body.innerText || '';
@@ -254,7 +300,6 @@ def open_rubii_rating_menu(page) -> bool:
                 return r.width > 0 && r.height > 0;
             };
 
-            // 先定位顶栏的“关注”或“发现”标签
             let anchorLeft = null;
             const navItems = Array.from(document.querySelectorAll('a, button, span, div'));
             for (const el of navItems) {
@@ -267,7 +312,6 @@ def open_rubii_rating_menu(page) -> bool:
                 }
             }
 
-            // 找位于 Rubii Logo 右侧、“关注”左侧的纯图标按钮（眼睛图标）
             const iconBtns = Array.from(document.querySelectorAll('button, [role="button"], div, span'))
                 .filter(el => {
                     if (!isVisible(el)) return false;
@@ -282,7 +326,6 @@ def open_rubii_rating_menu(page) -> bool:
 
             if (iconBtns.length === 0) return false;
 
-            // 优先选 button 且最靠近“关注”左侧的那个
             iconBtns.sort((a, b) => {
                 const aBtn = a.tagName === 'BUTTON' ? 0 : 1;
                 const bBtn = b.tagName === 'BUTTON' ? 0 : 1;
@@ -303,7 +346,6 @@ def open_rubii_rating_menu(page) -> bool:
 
 
 def inspect_rubii_ratings(page) -> dict:
-    """检查内容设定菜单中 PG / PG13 / R / R+ 的勾选状态"""
     return page.evaluate("""
         () => {
             document.querySelectorAll('[data-monitor-rating-item]').forEach(el => el.removeAttribute('data-monitor-rating-item'));
@@ -363,18 +405,6 @@ def inspect_rubii_ratings(page) -> dict:
 
 
 def enable_rubii_r_plus(page):
-    """进入 Rubii 发现页，确保 R 和 R+ 分级全部勾选"""
-    rating_api_logs = []
-
-    def track_rating_api(response):
-        try:
-            url = response.url
-            if "rubii" in url.lower() and "/api/" in url.lower():
-                rating_api_logs.append(f"{response.request.method} {response.status} {sanitize_url_for_log(url)}")
-        except Exception:
-            pass
-
-    page.on("response", track_rating_api)
     try:
         page.goto("https://rubii.ai/zh/explore", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(6000)
@@ -405,7 +435,6 @@ def enable_rubii_r_plus(page):
             page.locator(f'[data-monitor-rating-item="{to_click}"]').first.click(timeout=10000)
             page.wait_for_timeout(3500)
 
-            # 如果弹出 18+ 年龄确认弹窗，自动点确认
             clicked_confirm = page.evaluate("""
                 () => {
                     const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="dialog"]'));
@@ -425,22 +454,8 @@ def enable_rubii_r_plus(page):
             if clicked_confirm:
                 print(f"[rubii] 已自动确认年龄弹窗: {clicked_confirm}")
                 page.wait_for_timeout(3500)
-
-        # 打印开启后的存储键名（仅键名，不含敏感值）
-        storage_info = page.evaluate("""
-            () => ({
-                cookieNames: document.cookie.split(';').map(s => s.trim().split('=')[0]).filter(Boolean),
-                lsKeys: Object.keys(window.localStorage),
-                ssKeys: Object.keys(window.sessionStorage)
-            })
-        """)
-        print(f"[rubii] 发现页设置后存储键名: {storage_info}")
-        if rating_api_logs:
-            print("[rubii] 发现页接口记录:", list(dict.fromkeys(rating_api_logs))[:12])
     except Exception as e:
         print(f"[rubii] 自动开启 R+ 分级时出现异常: {e}")
-    finally:
-        page.remove_listener("response", track_rating_api)
 
 
 def click_rubii_moments_tab(page) -> str:
@@ -656,7 +671,7 @@ def fetch_lumao_items(page, target_url: str):
         try:
             url = response.url
             lower_url = url.lower()
-            if not any(d in lower_url for d in ("lumao", "lm.fan", "lmaicdn")):
+            if not any(d in lower_url for d in ("lumao", "lm.fan")):
                 return
             if any(lower_url.endswith(ext) for ext in (
                 ".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff", ".woff2", ".ico", ".mp4"
@@ -692,13 +707,19 @@ def fetch_lumao_items(page, target_url: str):
 
     page.on("response", handle_response)
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(8000)
+    page.wait_for_timeout(6000)
+
+    # 若首次仍被跳回首页，待页面脚本加载完登录态后再尝试进入作者主页一次
+    if "/profile/" in target_url and "/profile/" not in page.url:
+        print(f"[lumao] 首次落地页为 {page.url.split('?')[0]}，尝试二次进入作者主页...")
+        page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(6000)
+
     scroll_page(page, 2)
 
     final_url = page.url.split("?")[0]
     not_logged_in = has_login_button(page)
-    ls_after = page.evaluate("() => Object.keys(window.localStorage)")
-    print(f"[lumao] 当前落地页: {final_url}，登录按钮: {not_logged_in}，加载后LocalStorage键: {ls_after}")
+    print(f"[lumao] 当前落地页: {final_url}，登录按钮: {not_logged_in}")
     print("[lumao] 全部接口日志:")
     for line in list(dict.fromkeys(all_lumao_apis))[:20]:
         print("  ", line)
