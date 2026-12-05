@@ -1,6 +1,8 @@
+import base64
 import json
 import os
 import re
+import time
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import requests
 from playwright.sync_api import sync_playwright
@@ -17,6 +19,11 @@ TARGETS = [
         "platform": "lumao",
         "url": "https://www.lumao.chat/profile/1786092308217",
     },
+        {
+        "name": "Jinx - Lumao",
+        "platform": "lumao",
+        "url": "https://www.lumao.chat/profile/1793943927655",
+    },
 ]
 # ================= 下面的代码全都不用动 =================
 
@@ -28,8 +35,30 @@ PLATFORM_DOMAINS = {
     "rubii": (".rubii.ai", "rubii.ai"),
     "lumao": (".lumao.chat", "www.lumao.chat"),
 }
+PLATFORM_LABELS = {
+    "rubii": "Rubii",
+    "lumao": "Lumao",
+}
+PLATFORM_RENEW_GUIDES = {
+    "rubii": (
+        "更新步骤：\n"
+        "1. 电脑浏览器登录 Rubii 小号，确认能看到 18+ 时刻\n"
+        "2. 按 F12 → Console，输入并回车：\n"
+        "   copy(JSON.stringify(localStorage))\n"
+        "3. 去 GitHub 仓库 Settings → Secrets → Actions，覆盖更新 RUBII_LOCALSTORAGE"
+    ),
+    "lumao": (
+        "更新步骤：\n"
+        "1. 电脑浏览器登录 Lumao 小号并打开作者主页\n"
+        "2. 按 F12 → Console，运行 copy(document.cookie) 覆盖更新 LUMAO_COOKIES\n"
+        "3. 再运行 copy(JSON.stringify(localStorage)) 覆盖更新 LUMAO_LOCALSTORAGE"
+    ),
+}
 
 STATE_FILE = "state.json"
+META_KEY = "__meta__"
+ALERT_COOLDOWN_SECONDS = 12 * 3600       # 同一报警 12 小时内不重复刷屏
+PRE_EXPIRE_NOTICE_SECONDS = 24 * 3600    # 提前 24 小时预警
 PUSHPLUS_TOKEN = os.environ.get("PUSHPLUS_TOKEN", "").strip()
 
 CARD_ID_KEYS = (
@@ -90,6 +119,32 @@ def sanitize_url_for_log(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(safe_q), ""))
 
 
+def get_jwt_remaining_seconds(token: str):
+    """解析标准 JWT 的过期时间，返回剩余秒数（负数代表已过期）"""
+    try:
+        t = str(token).strip().strip('"')
+        parts = t.split(".")
+        if len(parts) != 3:
+            return None
+        payload_b64 = parts[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        exp = payload.get("exp")
+        if isinstance(exp, (int, float)):
+            return float(exp) - time.time()
+    except Exception:
+        pass
+    return None
+
+
+def get_rubii_token_remaining():
+    _, ls_data = parse_auth_secret("RUBII_LOCALSTORAGE")
+    token = ls_data.get("accessToken")
+    if not token:
+        return None
+    return get_jwt_remaining_seconds(token)
+
+
 def clean_cookies(items: list) -> list:
     same_site_map = {
         "strict": "Strict",
@@ -130,7 +185,6 @@ def clean_cookies(items: list) -> list:
 
 
 def parse_auth_secret(env_name: str, default_domain: str = "", default_host: str = ""):
-    """支持三种格式：Cookie-Editor JSON、LocalStorage JSON、或 F12 复制的原始 Cookie 文本"""
     raw = os.environ.get(env_name, "").strip()
     if not raw:
         return [], {}
@@ -187,7 +241,6 @@ def create_platform_context(browser, platform: str):
             all_cookies.extend(cookies)
             all_ls.update(ls_data)
 
-        # Lumao 未单独填 Cookie 时，自动把 LocalStorage 里的 jwt 同步写入 Cookie
         if platform == "lumao" and not all_cookies and "jwt" in all_ls:
             raw_jwt = str(all_ls["jwt"]).strip()
             try:
@@ -205,7 +258,6 @@ def create_platform_context(browser, platform: str):
                         "path": "/",
                         "secure": True,
                     })
-                print("[lumao] 未检测到单独 Cookie，已自动将 LocalStorage 中的 jwt 同步写入 Cookie")
 
         if all_cookies:
             context.add_cookies(all_cookies)
@@ -562,8 +614,9 @@ def fetch_rubii_items(page, target_url: str, need_enable_r_plus: bool):
         items = raw_role_links
         tab_status = "未匹配到角色链接，已回退全量链接"
 
+    auth_failed_reason = "页面检测到未登录状态（18+ 时刻将无法抓取）" if not_logged_in else ""
     login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
-    return items, f"（{tab_status}{login_hint}）"
+    return items, f"（{tab_status}{login_hint}）", auth_failed_reason
 
 
 def extract_cards_from_json(obj, depth: int = 0) -> dict:
@@ -709,39 +762,49 @@ def fetch_lumao_items(page, target_url: str):
     page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(6000)
 
-    # 若首次仍被跳回首页，待页面脚本加载完登录态后再尝试进入作者主页一次
     if "/profile/" in target_url and "/profile/" not in page.url:
         print(f"[lumao] 首次落地页为 {page.url.split('?')[0]}，尝试二次进入作者主页...")
-        page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(6000)
+        try:
+            page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(5000)
+        except Exception as e:
+            print(f"[lumao] 二次进入超时/失败: {e}")
 
     scroll_page(page, 2)
 
     final_url = page.url.split("?")[0]
     not_logged_in = has_login_button(page)
+    kicked_to_home = ("/profile/" in target_url) and ("/profile/" not in final_url)
     print(f"[lumao] 当前落地页: {final_url}，登录按钮: {not_logged_in}")
-    print("[lumao] 全部接口日志:")
-    for line in list(dict.fromkeys(all_lumao_apis))[:20]:
-        print("  ", line)
 
-    login_hint = "；⚠️页面显示未登录" if not_logged_in else ""
+    auth_failed_reason = ""
+    if kicked_to_home:
+        auth_failed_reason = f"访问作者主页被跳转至 {final_url}（登录凭证已失效）"
+    elif not_logged_in:
+        auth_failed_reason = "页面检测到未登录状态（登录凭证已失效）"
 
-    if api_items:
-        return api_items, f"（接口抓取{login_hint}）"
+    login_hint = "；⚠️页面显示未登录" if auth_failed_reason else ""
+
+    if api_items and not kicked_to_home:
+        return api_items, f"（接口抓取{login_hint}）", auth_failed_reason
 
     all_links = extract_page_links(page, final_url)
     char_links = {
         k: v for k, v in all_links.items()
         if any(p in k for p in ("/character/", "/char/", "/bot/", "/chat/", "/card/", "/role/", "/detail/", "/c/"))
     }
-    if char_links:
-        return char_links, f"（链接抓取{login_hint}）"
+    if char_links and not kicked_to_home:
+        return char_links, f"（链接抓取{login_hint}）", auth_failed_reason
 
     dom_cards = extract_lumao_dom_cards(page, final_url)
-    if dom_cards:
-        return dom_cards, f"（页面卡片抓取{login_hint}）"
+    if dom_cards and not kicked_to_home:
+        return dom_cards, f"（页面卡片抓取{login_hint}）", auth_failed_reason
 
-    return {}, f"（未抓到角色卡，落地页：{final_url}{login_hint}）"
+    print("[lumao] 未抓到角色卡，接口日志预览:")
+    for line in list(dict.fromkeys(all_lumao_apis))[:15]:
+        print("  ", line)
+
+    return {}, f"（未抓到角色卡，落地页：{final_url}{login_hint}）", auth_failed_reason
 
 
 def format_added_lines(added: dict) -> str:
@@ -752,6 +815,75 @@ def format_added_lines(added: dict) -> str:
         else:
             lines.append(f"【{title}】")
     return "\n\n".join(lines)
+
+
+def handle_auth_alerts(
+    platforms_checked: set,
+    platform_auth_failed: dict,
+    platform_auth_ok: set,
+    rubii_remaining,
+    alerts: dict,
+    fail_counts: dict,
+):
+    """统一处理登录过期预警、掉线报警（带 12 小时防刷屏）和恢复通知"""
+    now = time.time()
+
+    for platform in sorted(platforms_checked):
+        if platform not in PLATFORM_SECRETS:
+            continue
+        label = PLATFORM_LABELS.get(platform, platform)
+        guide = PLATFORM_RENEW_GUIDES.get(platform, "请重新导出登录凭证并更新 GitHub Secrets。")
+        expired_key = f"{platform}_expired"
+        expiring_key = f"{platform}_expiring"
+
+        # 确定性判断：Rubii JWT 时间本身已经彻底过期
+        token_hard_expired = (platform == "rubii" and rubii_remaining is not None and rubii_remaining <= 0)
+        reason = platform_auth_failed.get(platform, "")
+        if token_hard_expired and not reason:
+            reason = "Rubii 登录凭证（accessToken）有效期已结束"
+
+        if reason:
+            fail_counts[platform] = fail_counts.get(platform, 0) + 1
+            print(f"[{platform}] 登录异常（连续第 {fail_counts[platform]} 次）：{reason}")
+            # JWT 明确过期立刻报警；页面检测异常需连续 2 次确认，防止网络波动误报
+            if token_hard_expired or fail_counts[platform] >= 2:
+                last_alert = float(alerts.get(expired_key, 0))
+                if now - last_alert >= ALERT_COOLDOWN_SECONDS:
+                    send_wechat(
+                        f"⚠️ {label} 登录已失效，请更新凭证",
+                        f"监测到 {label} 登录状态失效，当前无法正常抓全角色卡。\n\n"
+                        f"异常原因：{reason}\n\n{guide}",
+                    )
+                    alerts[expired_key] = now
+                    alerts.pop(expiring_key, None)
+        elif platform in platform_auth_ok:
+            if fail_counts.get(platform, 0) > 0:
+                fail_counts.pop(platform, None)
+            if expired_key in alerts:
+                alerts.pop(expired_key, None)
+                send_wechat(
+                    f"✅ {label} 登录状态已恢复正常",
+                    f"{label} 已重新恢复正常登录并继续全天候盯梢。",
+                )
+
+    # Rubii 提前 24 小时到期预警
+    if "rubii" in platforms_checked and rubii_remaining is not None:
+        if 0 < rubii_remaining <= PRE_EXPIRE_NOTICE_SECONDS:
+            hours_left = max(1, int(round(rubii_remaining / 3600)))
+            last_notice = float(alerts.get("rubii_expiring", 0))
+            if "rubii_expired" not in alerts and (now - last_notice >= ALERT_COOLDOWN_SECONDS):
+                send_wechat(
+                    f"⏰ Rubii 登录将在约 {hours_left} 小时后过期",
+                    f"你的 Rubii 小号登录凭证（accessToken）即将在约 {hours_left} 小时后失效，"
+                    f"建议提前更新以免漏抓 18+ 时刻。\n\n{PLATFORM_RENEW_GUIDES['rubii']}",
+                )
+                alerts["rubii_expiring"] = now
+        elif rubii_remaining > PRE_EXPIRE_NOTICE_SECONDS and "rubii_expiring" in alerts:
+            alerts.pop("rubii_expiring", None)
+            send_wechat(
+                "✅ Rubii 登录凭证续期成功",
+                f"检测到新的 Rubii 登录凭证，距离下次过期还有约 {rubii_remaining / 86400:.1f} 天。",
+            )
 
 
 def main():
@@ -769,11 +901,28 @@ def main():
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             old_state = json.load(f)
 
+    old_meta = old_state.get(META_KEY) if isinstance(old_state.get(META_KEY), dict) else {}
+    old_alerts = dict(old_meta.get("alerts") or {})
+    old_fail_counts = dict(old_meta.get("fail_counts") or {})
+    alerts = dict(old_alerts)
+    fail_counts = dict(old_fail_counts)
+
     new_state = dict(old_state)
     changed = False
     startup_summary = []
     newly_added_summary = []
     rubii_r_plus_done = False
+
+    platforms_checked = set()
+    platform_auth_failed = {}
+    platform_auth_ok = set()
+
+    rubii_remaining = get_rubii_token_remaining()
+    if rubii_remaining is not None:
+        if rubii_remaining > 0:
+            print(f"[rubii] 当前 accessToken 距离过期还有约 {rubii_remaining / 86400:.1f} 天（{rubii_remaining / 3600:.1f} 小时）")
+        else:
+            print("[rubii] ⚠️ 当前 accessToken 已过期")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -786,17 +935,21 @@ def main():
             name = str(target.get("name") or target["url"]).strip()
             platform = str(target.get("platform", "none")).strip().lower()
             url = str(target["url"]).strip()
+            platforms_checked.add(platform)
 
             if platform not in contexts:
                 contexts[platform] = create_platform_context(browser, platform)
 
             page = contexts[platform].new_page()
+            auth_failed_reason = ""
             try:
                 if platform == "rubii":
-                    current_items, extra_note = fetch_rubii_items(page, url, not rubii_r_plus_done)
+                    current_items, extra_note, auth_failed_reason = fetch_rubii_items(
+                        page, url, not rubii_r_plus_done
+                    )
                     rubii_r_plus_done = True
                 elif platform == "lumao":
-                    current_items, extra_note = fetch_lumao_items(page, url)
+                    current_items, extra_note, auth_failed_reason = fetch_lumao_items(page, url)
                 else:
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(8000)
@@ -807,10 +960,19 @@ def main():
                 continue
             page.close()
 
+            if auth_failed_reason:
+                platform_auth_failed[platform] = auth_failed_reason
+            elif current_items:
+                platform_auth_ok.add(platform)
+
             sample_titles = list(current_items.values())[:5]
             print(f"抓取成功 [{name}]，共 {len(current_items)} 项{extra_note}，示例：{sample_titles}")
             info_line = f"• {name}\n  共 {len(current_items)} 个作品{extra_note}\n  示例：{', '.join(sample_titles[:3]) or '无'}"
             startup_summary.append(info_line)
+
+            # 登录已失效时跳过新卡比对，防止误报或污染基线
+            if auth_failed_reason:
+                continue
 
             if first_run:
                 new_state[url] = current_items
@@ -842,6 +1004,22 @@ def main():
         send_wechat("角色卡监控已启动", "\n\n".join(startup_summary))
     elif newly_added_summary:
         send_wechat("已新增监控目标", "以下新加入的作者已完成首次巡检：\n\n" + "\n\n".join(newly_added_summary))
+
+    handle_auth_alerts(
+        platforms_checked,
+        platform_auth_failed,
+        platform_auth_ok,
+        rubii_remaining,
+        alerts,
+        fail_counts,
+    )
+
+    if alerts != old_alerts or fail_counts != old_fail_counts:
+        if alerts or fail_counts:
+            new_state[META_KEY] = {"alerts": alerts, "fail_counts": fail_counts}
+        else:
+            new_state.pop(META_KEY, None)
+        changed = True
 
     if changed:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
