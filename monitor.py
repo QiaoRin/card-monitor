@@ -20,6 +20,11 @@ TARGETS = [
         "url": "https://rubii.ai/profile/Jinx__eb4f9f0b-2f9d-498d-a96a-f03f249e151a",
     },
     {
+        "name": "白羊 - Rubii",
+        "platform": "rubii",
+        "url": "https://rubii.ai/profile/%E4%B8%9C%E9%A3%8E%E7%A0%B4__664a0f94-9e1f-4a5f-86cd-bfdfa602f880",
+    },
+    {
         "name": "越前 - Lumao",
         "platform": "lumao",
         "url": "https://www.lumao.chat/profile/1786092308217",
