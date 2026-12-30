@@ -108,5 +108,11 @@
     "https://rubii.ai/zh/create": "创建",
     "https://rubii.ai/zh/message": "消息中心",
     "https://rubii.ai/zh/mine": "我的"
+  },
+  "__meta__": {
+    "alerts": {
+      "rubii_expiring": 1798591630.3146932
+    },
+    "fail_counts": {}
   }
 }
