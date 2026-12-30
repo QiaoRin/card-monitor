@@ -15,6 +15,11 @@ TARGETS = [
         "url": "https://rubii.ai/profile/%E4%B8%8D%E6%B0%94%E4%B8%8D%E6%B0%94__7f720b6f-d689-4b10-bca7-1b5e05871f32",
     },
     {
+        "name": "定风波 - Rubii",
+        "platform": "rubii",
+        "url": "https://rubii.ai/profile/Rubii__f0e61903-d8f7-4e91-8307-8d84079f6f29",
+    },
+    {
         "name": "Jinx - Rubii",
         "platform": "rubii",
         "url": "https://rubii.ai/profile/Jinx__eb4f9f0b-2f9d-498d-a96a-f03f249e151a",
