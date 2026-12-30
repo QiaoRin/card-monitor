@@ -109,10 +109,9 @@
     "https://rubii.ai/zh/message": "消息中心",
     "https://rubii.ai/zh/mine": "我的"
   },
-  "__meta__": {
-    "alerts": {
-      "rubii_expiring": 1798635743.6334937
-    },
-    "fail_counts": {}
+  "https://rubii.ai/profile/Rubii__f0e61903-d8f7-4e91-8307-8d84079f6f29": {
+    "https://rubii.ai/character/%E5%AE%B4%E9%9B%8E__chara_6b23b04aff90a3670000df79": "[角色] 宴雎 9.6K",
+    "https://rubii.ai/chat/%E5%AE%B4%E9%9B%8E__6b23d773703734c367349178": "[时刻] 【限bg】捡到一个野男人",
+    "https://rubii.ai/chat/%E5%AE%B4%E9%9B%8E__6b23b04bff90a3670000dfd4": "[时刻] 【限bg】代发"
   }
 }
